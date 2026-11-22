@@ -15,8 +15,9 @@ Adding a new function with Copilot
 """
 
 import math
-import Rhino.Geometry as rg
 import random
+import System.Drawing as sd
+import Rhino.Geometry as rg
 
 def create_fractal_tree(
     base_point=None,
@@ -571,3 +572,1390 @@ def grow_tangent_spheres(
     tip_points = [pt for (pt, d, r) in tips]
 
     return spheres, lines, tip_points
+
+import math
+import random
+
+
+# ======================================================================
+# PARTE 1 -- Un fiore: punti (stitches), molle, relaxation
+# ======================================================================
+# Stessa idea dell'esempio: ogni giro ha `increase` volte i punti del giro
+# precedente. Non c'e' spazio su un disco piatto, quindi la superficie si
+# increspa. Qui pero' NON costruiamo una mesh: i punti vengono poi
+# attraversati da un unico filo con spessore (vedi parte 2).
+
+
+def neighbour_keys(k):
+    """Le 27 celle della griglia attorno alla cella k (inclusa)."""
+    x, y, z = k
+    for dx in (-1, 0, 1):
+        for dy in (-1, 0, 1):
+            for dz in (-1, 0, 1):
+                yield (x + dx, y + dy, z + dz)
+
+
+def nudge(a, b, d, f, fixed_a, fixed_b):
+    """Sposta due punti lungo il vettore d = b - a.
+
+    f > 0: i punti si avvicinano (molla troppo lunga).
+    f < 0: i punti si allontanano (troppo vicini).
+    Un punto fisso non si muove: l'altro fa tutto il movimento.
+    """
+    if fixed_a and fixed_b:
+        return
+    share = 1.0 if (fixed_a or fixed_b) else 0.5
+    if not fixed_a:
+        a[0] += d[0] * f * share
+        a[1] += d[1] * f * share
+        a[2] += d[2] * f * share
+    if not fixed_b:
+        b[0] -= d[0] * f * share
+        b[1] -= d[1] * f * share
+        b[2] -= d[2] * f * share
+
+
+def relax(pts, fixed, springs, linked, steps, min_dist,
+          external_points=None):
+    """Rilassa i punti: le molle mantengono le misure, le collisioni
+    impediscono che due punti stiano nello stesso posto.
+
+    Params:
+        pts (list): lista di [x, y, z], viene modificata.
+        fixed (list): True per i punti che non si muovono.
+        springs (list): (i, j, lunghezza_a_riposo, rigidita').
+        linked (set): coppie (i, j) gia' unite da una molla.
+        steps (int): numero di iterazioni.
+        min_dist (float): distanza minima tra due punti.
+        external_points (list): punti fissi di altri fiori da evitare.
+    """
+    external_grid = {}
+    if external_points:
+        for point in external_points:
+            key = (int(math.floor(point[0] / min_dist)),
+                   int(math.floor(point[1] / min_dist)),
+                   int(math.floor(point[2] / min_dist)))
+            external_grid.setdefault(key, []).append(point)
+
+    for _ in range(steps):
+
+        # molle
+        for (i, j, rest, k) in springs:
+            a = pts[i]
+            b = pts[j]
+            d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]]
+            length = math.sqrt(d[0] ** 2 + d[1] ** 2 + d[2] ** 2)
+            if length < 1e-9:
+                continue
+            nudge(a, b, d, k * (length - rest) / length, fixed[i], fixed[j])
+
+        # collisioni: griglia spaziale, si confrontano solo i vicini
+        grid = {}
+        for idx, p in enumerate(pts):
+            key = (int(math.floor(p[0] / min_dist)),
+                   int(math.floor(p[1] / min_dist)),
+                   int(math.floor(p[2] / min_dist)))
+            grid.setdefault(key, []).append(idx)
+
+        for key, members in grid.items():
+            for nk in neighbour_keys(key):
+                others = grid.get(nk)
+                if not others:
+                    continue
+                for i in members:
+                    for j in others:
+                        if j <= i or (i, j) in linked:
+                            continue
+                        a = pts[i]
+                        b = pts[j]
+                        d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]]
+                        d2 = d[0] ** 2 + d[1] ** 2 + d[2] ** 2
+                        if d2 >= min_dist * min_dist or d2 < 1e-12:
+                            continue
+                        dist = math.sqrt(d2)
+                        nudge(a, b, d, -(min_dist - dist) / dist,
+                              fixed[i], fixed[j])
+
+        # Repel movable points from stitch points in already placed flowers.
+        for i, point in enumerate(pts):
+            if fixed[i]:
+                continue
+            key = (int(math.floor(point[0] / min_dist)),
+                   int(math.floor(point[1] / min_dist)),
+                   int(math.floor(point[2] / min_dist)))
+            for nk in neighbour_keys(key):
+                for other in external_grid.get(nk, ()):
+                    dx = point[0] - other[0]
+                    dy = point[1] - other[1]
+                    dz = point[2] - other[2]
+                    d2 = dx * dx + dy * dy + dz * dz
+                    if d2 >= min_dist * min_dist or d2 < 1e-12:
+                        continue
+                    distance = math.sqrt(d2)
+                    push = (min_dist - distance) / distance
+                    point[0] += dx * push
+                    point[1] += dy * push
+                    point[2] += dz * push
+
+
+def grow_flower_points(rounds, first_round, increase, stitch_width,
+                       stitch_height, iterations, rng, max_stitches=400):
+    """Fa crescere i punti di un fiore, giro dopo giro.
+
+    Params:
+        rounds (int): numero di giri.
+        first_round (int): punti dell'anello iniziale (fisso).
+        increase (int): punti nuovi per ogni punto del giro prima.
+        stitch_width (float): larghezza di un punto.
+        stitch_height (float): altezza di un giro.
+        iterations (int): passi di relaxation dopo ogni giro.
+        rng (random.Random): generatore casuale (per i piccoli offset).
+        max_stitches (int): limite di sicurezza per giro.
+
+    Returns:
+        list: [[x, y, z], ...] in ordine di lavorazione (anello, poi giro 1,
+        poi giro 2, ...). L'ordine serve per far passare il filo.
+    """
+    pts = []
+    fixed = []
+    springs = []
+    linked = set()
+    parent_of = {}
+
+    def add_spring(i, j, rest, stiffness):
+        springs.append((i, j, rest, stiffness))
+        linked.add((min(i, j), max(i, j)))
+
+    # anello iniziale, fisso, con raggio tale che i punti distino stitch_width
+    ring_radius = first_round * stitch_width / (2.0 * math.pi)
+    ring = []
+    for i in range(first_round):
+        ang = 2.0 * math.pi * i / first_round
+        pts.append([ring_radius * math.cos(ang),
+                    ring_radius * math.sin(ang),
+                    0.0])
+        fixed.append(True)
+        ring.append(i)
+
+    for _ in range(rounds):
+        if len(ring) * increase > max_stitches:
+            break
+        new_ring = []
+
+        for parent in ring:
+            p = pts[parent]
+
+            # direzione di crescita: continua la linea nonno -> genitore
+            if parent in parent_of:
+                g = pts[parent_of[parent]]
+                direction = [p[0] - g[0], p[1] - g[1], p[2] - g[2]]
+            else:
+                direction = [p[0], p[1], 0.0]
+            size = math.sqrt(sum(c * c for c in direction)) or 1.0
+            direction = [c / size for c in direction]
+
+            for _k in range(increase):
+                jitter = 0.3 * stitch_width
+                pts.append([p[c] + direction[c] * stitch_height
+                            + rng.uniform(-jitter, jitter)
+                            for c in range(3)])
+                fixed.append(False)
+                child = len(pts) - 1
+                parent_of[child] = parent
+                new_ring.append(child)
+                add_spring(parent, child, stitch_height, 1.0)
+
+        count = len(new_ring)
+        for k in range(count):
+            # larghezza del punto
+            add_spring(new_ring[k], new_ring[(k + 1) % count],
+                       stitch_width, 1.0)
+            # molla debole al punto dopo il prossimo: tiene liscio il giro
+            if count > 4:
+                add_spring(new_ring[k], new_ring[(k + 2) % count],
+                           2.0 * stitch_width, 0.15)
+
+        ring = new_ring
+        relax(pts, fixed, springs, linked, iterations, 0.9 * stitch_width)
+
+    return pts
+
+
+# ======================================================================
+# PARTE 2 -- Il filo con spessore
+# ======================================================================
+
+
+def make_thread_curve(pts):
+    """Un'unica curva liscia che passa per tutti i punti, in ordine.
+
+    Nel crochet in tondo i giri sono una spirale continua: un solo filo.
+    """
+    points = [rg.Point3d(p[0], p[1], p[2]) for p in pts]
+    return rg.Curve.CreateInterpolatedCurve(points, 3)
+
+
+def make_tube(curve, radius, tol=0.01):
+    """Trasforma una curva in un tubo (Brep) con raggio `radius`.
+
+    Returns:
+        list: lista di Brep (vuota se Rhino non riesce a fare il tubo;
+        in quel caso prova a ridurre il raggio).
+    """
+    cap = getattr(rg.PipeCapMode, "Round")
+    breps = rg.Brep.CreatePipe(curve, radius, False, cap, True, tol, tol)
+    return list(breps) if breps else []
+
+
+def breps_to_colored_mesh(breps, color):
+    """Unisce dei Brep in una sola mesh e le da' un colore uniforme."""
+    mesh = breps_to_mesh(breps)
+    mesh.VertexColors.CreateMonotoneMesh(color)
+    return mesh
+
+
+def breps_to_mesh(breps):
+    """Unisce dei Brep in una sola mesh senza impostare un colore."""
+    mesh = rg.Mesh()
+    params = rg.MeshingParameters.Smooth
+    for b in breps:
+        parts = rg.Mesh.CreateFromBrep(b, params)
+        if parts:
+            for m in parts:
+                mesh.Append(m)
+    mesh.Normals.ComputeNormals()
+    return mesh
+
+
+def _make_flower_thread_curve(points, loop_width, loop_height):
+    """Create the yarn path through the raised loops of a flower."""
+    loop_samples = 8
+    path_points = []
+    vertical = rg.Vector3d.ZAxis
+
+    for index, point in enumerate(points):
+        previous = points[max(0, index - 1)]
+        following = points[min(len(points) - 1, index + 1)]
+        tangent = rg.Vector3d(
+            following[0] - previous[0],
+            following[1] - previous[1],
+            0.0,
+        )
+        if not tangent.Unitize():
+            tangent = rg.Vector3d.XAxis
+
+        center = rg.Point3d(point[0], point[1], point[2])
+        for sample in range(loop_samples):
+            angle = 2.0 * math.pi * sample / loop_samples
+            loop_point = (
+                center
+                + tangent * (loop_width * math.cos(angle))
+                + vertical * (loop_height * math.sin(angle))
+            )
+            path_points.append(loop_point)
+
+    return rg.Curve.CreateInterpolatedCurve(path_points, 3)
+
+
+def make_crochet_flower(
+    rounds=2,
+    first_round=8,
+    increase=3,
+    stitch_width=1.0,
+    stitch_height=2.0,
+    iterations=30,
+    thread_radius=0.12,
+    loop_width=None,
+    loop_height=None,
+    seed=1,
+    max_stitches=400,
+    base_point=None,
+    angle_x_deg=0.0,
+    angle_y_deg=0.0,
+    stitch_points=None,
+) -> rg.Mesh:
+    """Build one crocheted flower as a Rhino mesh.
+
+    Unlike make_bouquet, this function builds one flower only, so each
+    Grasshopper component can control its own parameters. The thread passes
+    through a series of raised loops around the stitch points.
+
+    Params:
+        rounds (int): Number of growth rounds. Default 2.
+        first_round (int): Stitches in the starting ring. Default 8.
+        increase (int): New stitches per existing stitch and round. Default 3.
+        stitch_width (float): Spacing between stitches. Default 1.0.
+        stitch_height (float): Growth height per round. Default 2.0.
+        iterations (int): Relaxation steps after each round. Default 30.
+        thread_radius (float): Radius of the yarn tube. Default 0.12.
+        loop_width (float): Half-width of each yarn loop. Defaults to 0.35
+            times stitch_width.
+        loop_height (float): Half-height of each yarn loop. Defaults to 0.65
+            times stitch_width.
+        seed (int): Same seed gives the same flower. Default 1.
+        max_stitches (int): Maximum stitches in one round. Default 400.
+        base_point (Rhino.Geometry.Point3d): Position of the flower.
+            Defaults to the world origin.
+        angle_x_deg (float): Rotation around the world X axis, in degrees.
+            Default 0.0.
+        angle_y_deg (float): Rotation around the world Y axis, in degrees.
+            Default 0.0.
+        stitch_points (list): Optional precomputed [x, y, z] points in
+            crochet order and local coordinates. When supplied, these are
+            used instead of growing new points.
+
+    Returns:
+        Rhino.Geometry.Mesh: An uncolored mesh representing the flower's yarn.
+    """
+    if stitch_points is None:
+        rng = random.Random(seed)
+        points = grow_flower_points(
+            rounds,
+            first_round,
+            increase,
+            stitch_width,
+            stitch_height,
+            iterations,
+            rng,
+            max_stitches,
+        )
+    else:
+        points = [list(point) for point in stitch_points]
+        if any(len(point) != 3 for point in points):
+            raise ValueError("Each stitch point must have three coordinates.")
+    if len(points) < 2:
+        raise ValueError("The flower needs at least two stitch points.")
+
+    loop_width = loop_width if loop_width is not None else 0.35 * stitch_width
+    loop_height = loop_height if loop_height is not None else 0.65 * stitch_width
+    curve = _make_flower_thread_curve(points, loop_width, loop_height)
+    if curve is None:
+        raise RuntimeError("Rhino could not create the flower's thread curve.")
+
+    breps = make_tube(curve, thread_radius)
+    if not breps:
+        raise RuntimeError("Rhino could not create a tube for the flower thread.")
+
+    mesh = breps_to_mesh(breps)
+
+    if base_point is None:
+        base_point = rg.Point3d.Origin
+    if angle_x_deg is None:
+        angle_x_deg = 0.0
+    if angle_y_deg is None:
+        angle_y_deg = 0.0
+
+    rotation_x = rg.Transform.Rotation(
+        math.radians(angle_x_deg),
+        rg.Vector3d.XAxis,
+        rg.Point3d.Origin,
+    )
+    rotation_y = rg.Transform.Rotation(
+        math.radians(angle_y_deg),
+        rg.Vector3d.YAxis,
+        rg.Point3d.Origin,
+    )
+    translation = rg.Transform.Translation(
+        rg.Vector3d(base_point.X, base_point.Y, base_point.Z)
+    )
+
+    for transform in (rotation_x, rotation_y, translation):
+        if not mesh.Transform(transform):
+            raise RuntimeError("Rhino could not position or rotate the flower mesh.")
+
+    return mesh
+
+
+# ======================================================================
+# PARTE 3 -- Controllo delle intersezioni (griglia spaziale)
+# ======================================================================
+# Idea: la curva del filo viene campionata senza creare una mesh a ogni
+# tentativo. Due fili sono considerati troppo vicini se due campioni distano
+# meno di 2 * raggio_filo + gioco. La mesh si crea solo dopo il posizionamento.
+# Per non confrontare tutti con tutti, i punti stanno in una griglia
+# (come nel tuo codice delle sfere tangenti): si controllano solo le
+# 27 celle vicine.
+
+
+def sample_curve(curve, spacing):
+    """Punti equidistanti (circa `spacing`) lungo una curva."""
+    params = curve.DivideByLength(spacing, True)
+    if not params:
+        return [curve.PointAtStart, curve.PointAtEnd]
+    return [curve.PointAt(t) for t in params]
+
+
+def cell_of(pt, cs):
+    return (int(math.floor(pt.X / cs)),
+            int(math.floor(pt.Y / cs)),
+            int(math.floor(pt.Z / cs)))
+
+
+def collides(points, kind, grid, cs, min_dist):
+    """True se uno dei punti e' troppo vicino a punti gia' nella griglia.
+
+    `kind` e' "thread" (filo del fiore) o "stem" (gambo). Due gambi non si
+    controllano tra loro: si incontrano per forza nel punto del mazzo.
+    """
+    for p in points:
+        for nk in neighbour_keys(cell_of(p, cs)):
+            if nk not in grid:
+                continue
+            for (q, q_kind) in grid[nk]:
+                if kind == "stem" and q_kind == "stem":
+                    continue
+                if p.DistanceTo(q) < min_dist:
+                    return True
+    return False
+
+
+def add_to_grid(points, kind, grid, cs):
+    for p in points:
+        grid.setdefault(cell_of(p, cs), []).append((p, kind))
+
+
+# ======================================================================
+# PARTE 4 -- Il bouquet
+# ======================================================================
+
+
+def make_bouquet(
+    n_flowers=5,
+    rounds=3,
+    first_round=8,
+    increase=3,
+    stitch_width=1.0,
+    iterations=60,
+    thread_radius=0.15,
+    stem_radius=None,
+    clearance=0.3,
+    tilt_deg=55.0,
+    h_start=8.0,
+    h_step=1.0,
+    h_max=200.0,
+    palette=None,
+    seed=1,
+    base_point=None,
+    include_stems=True,
+) -> list[rg.Mesh]:
+    """Build a bouquet of crocheted flowers made from thick thread.
+
+    The first flower is central. Other flowers use the same stitch parameters,
+    are placed in fixed radial directions, and move outward until they fit
+    below the central flower's height. If needed, their round count is reduced.
+    Bouquet loops are smaller relative to stitch spacing than standalone
+    crochet flowers.
+
+    Params:
+        n_flowers (int): Number of flowers. Default 5.
+        rounds, first_round, increase, stitch_width, iterations:
+            Parameters for an individual flower (see grow_flower_points).
+            Outer flowers may use fewer rounds, but never fewer than two.
+            Each final flower mesh is built by make_crochet_flower.
+        thread_radius (float): Thread radius. Default 0.15.
+        stem_radius (float): Stem radius. Defaults to thread_radius.
+        clearance (float): Minimum clearance between different flowers.
+        tilt_deg (float): Tilt of the outer flowers from vertical, in
+            degrees. Larger values spread the bouquet further.
+        h_start (float): Initial distance of a flower from the origin and
+            height of the central flower.
+        h_step (float): Distance added after each placement attempt.
+        h_max (float): Safety limit, further capped so an outer flower's
+            center does not rise above the central flower.
+        palette (list): One System.Drawing.Color per flower.
+        seed (int): Same seed gives the same result.
+        base_point (Rhino.Geometry.Point3d): Point where the flower stems
+            start. Defaults to the world origin.
+        include_stems (bool): Include the connecting stems in the output.
+            Defaults to True.
+
+    Returns:
+        list[Rhino.Geometry.Mesh]: One colored mesh per flower.
+    """
+    if rounds < 2:
+        raise ValueError("A bouquet needs at least two rounds per flower.")
+    if h_step <= 0.0:
+        raise ValueError("h_step must be greater than zero.")
+    if stem_radius is None:
+        stem_radius = thread_radius
+
+    rng = random.Random(seed)
+
+    if palette is None:
+        palette = [
+            sd.Color.FromArgb(235, 100, 150),   # rosa
+            sd.Color.FromArgb(240, 150, 40),    # arancio
+            sd.Color.FromArgb(245, 210, 60),    # giallo
+            sd.Color.FromArgb(140, 90, 200),    # viola
+            sd.Color.FromArgb(70, 130, 210),    # azzurro
+        ]
+
+    min_dist = 2.0 * thread_radius + clearance
+    cs = min_dist                       # dimensione cella = distanza minima
+    sample_spacing = 0.5 * min_dist     # campionamento fitto del filo
+    loop_width = 0.25 * stitch_width
+    loop_height = 0.45 * stitch_width
+    max_stitches = 400
+
+    # 1 -- piazza i fiori uno alla volta
+    grid = {}
+    if base_point is None:
+        base_point = rg.Point3d.Origin
+    gather = rg.Point3d(base_point)
+    placed_meshes = []
+    stems = []
+    placed_stitch_points = []
+    central_height = h_start
+
+    def relaxation_structure(round_count):
+        fixed = [True] * first_round
+        springs = []
+        linked = set()
+
+        def add_spring(i, j, rest, stiffness):
+            springs.append((i, j, rest, stiffness))
+            linked.add((min(i, j), max(i, j)))
+
+        ring = list(range(first_round))
+        next_index = first_round
+        for _ in range(round_count):
+            new_ring = []
+            for parent in ring:
+                children = list(range(next_index, next_index + increase))
+                next_index += increase
+                fixed.extend([False] * increase)
+                for child in children:
+                    add_spring(parent, child, 2.0 * stitch_width, 1.0)
+                new_ring.extend(children)
+
+            for k in range(len(new_ring)):
+                add_spring(new_ring[k], new_ring[(k + 1) % len(new_ring)],
+                           stitch_width, 1.0)
+                if len(new_ring) > 4:
+                    add_spring(new_ring[k],
+                               new_ring[(k + 2) % len(new_ring)],
+                               2.0 * stitch_width, 0.15)
+            ring = new_ring
+
+        return fixed, springs, linked
+
+    def realized_round_count(requested_rounds):
+        ring_count = first_round
+        realized = 0
+        for _ in range(requested_rounds):
+            if ring_count * increase > max_stitches:
+                break
+            ring_count *= increase
+            realized += 1
+        return realized
+
+    for i in range(n_flowers):
+        # Direzioni radiali equispaziate e ripetibili.
+        if i == 0:
+            tilt = 0.0
+            azimuth = 0.0
+        else:
+            tilt = math.radians(tilt_deg)
+            azimuth = 2.0 * math.pi * (i - 1) / (n_flowers - 1)
+        u = rg.Vector3d(math.sin(tilt) * math.cos(azimuth),
+                        math.sin(tilt) * math.sin(azimuth),
+                        math.cos(tilt))
+
+        round_counts = [rounds] if i == 0 else range(rounds, 1, -1)
+        accepted = None
+
+        for round_count in round_counts:
+            base_local_points = grow_flower_points(
+                round_count, first_round, increase, stitch_width,
+                2.0 * stitch_width, iterations, rng, max_stitches)
+            fixed, springs, linked = relaxation_structure(
+                realized_round_count(round_count))
+
+            if i == 0:
+                max_h = h_start
+            elif u.Z > 1e-9:
+                max_h = min(h_max, central_height / u.Z)
+            else:
+                max_h = h_max
+
+            h = h_start
+            while h <= max_h + 1e-9:
+                center = gather + u * h
+                plane = rg.Plane(center, u)
+                xform = rg.Transform.PlaneToPlane(rg.Plane.WorldXY, plane)
+
+                local_points = [list(point) for point in base_local_points]
+                local_external_points = []
+                for point in placed_stitch_points:
+                    relative = rg.Vector3d(
+                        point[0] - center.X,
+                        point[1] - center.Y,
+                        point[2] - center.Z,
+                    )
+                    local_external_points.append([
+                        rg.Vector3d.Multiply(relative, plane.XAxis),
+                        rg.Vector3d.Multiply(relative, plane.YAxis),
+                        rg.Vector3d.Multiply(relative, plane.ZAxis),
+                    ])
+
+                if i > 0:
+                    relax(local_points, fixed, springs, linked, iterations,
+                          0.9 * stitch_width, local_external_points)
+
+                world_points = []
+                for point in local_points:
+                    world_point = rg.Point3d(point[0], point[1], point[2])
+                    world_point.Transform(xform)
+                    world_points.append(
+                        [world_point.X, world_point.Y, world_point.Z])
+
+                thread_curve = _make_flower_thread_curve(
+                    local_points, loop_width, loop_height)
+                if thread_curve is None:
+                    raise RuntimeError(
+                        "Rhino could not create the flower's thread curve.")
+                if not thread_curve.Transform(xform):
+                    raise RuntimeError(
+                        "Rhino could not position or rotate the flower's thread.")
+                thread_pts = sample_curve(thread_curve, sample_spacing)
+
+                stem_line = rg.Line(gather, center)
+                stem_pts = sample_curve(rg.LineCurve(stem_line),
+                                        sample_spacing)
+
+                free = (not collides(thread_pts, "thread", grid, cs, min_dist)
+                        and not collides(stem_pts, "stem", grid, cs, min_dist))
+                if free:
+                    accepted = (local_points, xform, stem_line, thread_pts,
+                                stem_pts, world_points)
+                    break
+
+                if h >= max_h - 1e-9:
+                    break
+                h = min(h + h_step, max_h)
+
+            if accepted is not None:
+                break
+
+        if accepted is None:
+            raise RuntimeError(
+                "Could not place flower {0} without intersections while "
+                "keeping at least two rounds below the central flower."
+                .format(i))
+
+        (local_points, xform, stem_line, thread_pts, stem_pts,
+         world_points) = accepted
+        flower_mesh = make_crochet_flower(
+            rounds=round_count,
+            first_round=first_round,
+            increase=increase,
+            stitch_width=stitch_width,
+            stitch_height=2.0 * stitch_width,
+            iterations=iterations,
+            thread_radius=thread_radius,
+            loop_width=loop_width,
+            loop_height=loop_height,
+            seed=seed,
+            max_stitches=max_stitches,
+            stitch_points=local_points,
+        )
+        if not flower_mesh.Transform(xform):
+            raise RuntimeError(
+                "Rhino could not position or rotate a bouquet flower.")
+        if flower_mesh.Vertices.Count == 0:
+            raise RuntimeError("Rhino could not create the bouquet flower mesh.")
+
+        add_to_grid(thread_pts, "thread", grid, cs)
+        add_to_grid(stem_pts, "stem", grid, cs)
+        placed_meshes.append(flower_mesh)
+        stems.append(stem_line)
+        placed_stitch_points.extend(world_points)
+
+    # 3 -- aggiungi i gambi e assegna il colore uniforme a ogni fiore.
+    meshes = []
+    for i in range(n_flowers):
+        color = palette[i % len(palette)]
+        mesh = placed_meshes[i]
+        if include_stems:
+            stem_mesh = breps_to_mesh(
+                make_tube(rg.LineCurve(stems[i]), stem_radius))
+            mesh.Append(stem_mesh)
+        mesh.Normals.ComputeNormals()
+        mesh.Compact()
+        mesh.VertexColors.CreateMonotoneMesh(color)
+        meshes.append(mesh)
+
+    return meshes
+
+
+# ======================================================================
+# USO IN GRASSHOPPER
+# ======================================================================
+if __name__ == "__main__":
+    bouquet = make_bouquet(
+        n_flowers=5,
+        rounds=3,
+        first_round=8,
+        increase=3,
+        iterations=60,
+        tilt_deg=55.0,
+        seed=1,
+    )
+
+
+    import math
+import random
+
+import Rhino.Geometry as rg
+
+
+# Parametri iniziali del pavimento. La dimensione delle tessere e' fissa.
+GRID_NX = 10
+GRID_NY = 10
+TILE_SIZE = 5.0
+FLOOR_SEED = 1
+
+
+# ======================================================================
+# PARTE 1 -- La libreria di tessere (tile)
+# ======================================================================
+# Ogni tessera vive in un quadrato di lato 1, da (0,0) a (1,1).
+# Una tessera e' una funzione che restituisce una lista di curve.
+# Per fare un'altra tessera basta scrivere un'altra funzione.
+
+
+def _tile_point(x, y):
+    return rg.Point3d(x, y, 0)
+
+
+def _tile_loop(segments):
+    loop = rg.PolyCurve()
+    for segment in segments:
+        loop.Append(segment)
+    return loop
+
+
+def _tile_line(start, end):
+    return rg.LineCurve(start, end)
+
+
+def _tile_arc(start, middle, end):
+    return rg.ArcCurve(rg.Arc(start, middle, end))
+
+
+def _tile_rectangle(x0, y0, x1, y1):
+    p00 = _tile_point(x0, y0)
+    p10 = _tile_point(x1, y0)
+    p11 = _tile_point(x1, y1)
+    p01 = _tile_point(x0, y1)
+    return _tile_loop([
+        _tile_line(p00, p10),
+        _tile_line(p10, p11),
+        _tile_line(p11, p01),
+        _tile_line(p01, p00),
+    ])
+
+
+def _tile_semicircle(side, radius=1.0 / 6.0):
+    if side == "bottom":
+        start = _tile_point(0.5 - radius, 0)
+        middle = _tile_point(0.5, radius)
+        end = _tile_point(0.5 + radius, 0)
+    elif side == "right":
+        start = _tile_point(1, 0.5 - radius)
+        middle = _tile_point(1 - radius, 0.5)
+        end = _tile_point(1, 0.5 + radius)
+    elif side == "top":
+        start = _tile_point(0.5 - radius, 1)
+        middle = _tile_point(0.5, 1 - radius)
+        end = _tile_point(0.5 + radius, 1)
+    else:
+        start = _tile_point(0, 0.5 - radius)
+        middle = _tile_point(radius, 0.5)
+        end = _tile_point(0, 0.5 + radius)
+    arc = _tile_arc(start, middle, end)
+    loop = _tile_loop([arc, _tile_line(end, start)])
+    return arc, loop
+
+
+def _tile_quarter_circle(corner, radius=1.0 / 3.0):
+    diagonal = radius / math.sqrt(2.0)
+    if corner == "bottom_left":
+        center = _tile_point(0, 0)
+        start = _tile_point(radius, 0)
+        middle = _tile_point(diagonal, diagonal)
+        end = _tile_point(0, radius)
+    elif corner == "bottom_right":
+        center = _tile_point(1, 0)
+        start = _tile_point(1 - radius, 0)
+        middle = _tile_point(1 - diagonal, diagonal)
+        end = _tile_point(1, radius)
+    elif corner == "top_right":
+        center = _tile_point(1, 1)
+        start = _tile_point(1, 1 - radius)
+        middle = _tile_point(1 - diagonal, 1 - diagonal)
+        end = _tile_point(1 - radius, 1)
+    else:
+        center = _tile_point(0, 1)
+        start = _tile_point(radius, 1)
+        middle = _tile_point(diagonal, 1 - diagonal)
+        end = _tile_point(0, 1 - radius)
+    arc = _tile_arc(start, middle, end)
+    loop = _tile_loop([
+        arc,
+        _tile_line(end, center),
+        _tile_line(center, start),
+    ])
+    return arc, loop
+
+
+def _tile_definition(tile_type):
+    if tile_type == 0:
+        lobes = [_tile_semicircle(side) for side in ("bottom", "right", "top")]
+        bottom_arc, right_arc, top_arc = [item[0] for item in lobes]
+        background = _tile_loop([
+            _tile_line(_tile_point(0, 0), _tile_point(1.0 / 3.0, 0)),
+            bottom_arc,
+            _tile_line(_tile_point(2.0 / 3.0, 0), _tile_point(1, 0)),
+            _tile_line(_tile_point(1, 0), _tile_point(1, 1.0 / 3.0)),
+            right_arc,
+            _tile_line(_tile_point(1, 2.0 / 3.0), _tile_point(1, 1)),
+            _tile_line(_tile_point(1, 1), _tile_point(2.0 / 3.0, 1)),
+            _tile_arc(
+                _tile_point(2.0 / 3.0, 1),
+                _tile_point(0.5, 1.0 - 1.0 / 6.0),
+                _tile_point(1.0 / 3.0, 1),
+            ),
+            _tile_line(_tile_point(1.0 / 3.0, 1), _tile_point(0, 1)),
+            _tile_line(_tile_point(0, 1), _tile_point(0, 0)),
+        ])
+        shape_loops = [item[1] for item in lobes]
+        color_loops = {0: [background], 1: shape_loops}
+        curves = [bottom_arc, right_arc, top_arc]
+    elif tile_type == 1:
+        quarters = [
+            _tile_quarter_circle(corner)
+            for corner in (
+                "bottom_left",
+                "bottom_right",
+                "top_right",
+                "top_left",
+            )
+        ]
+        sw_arc, se_arc, ne_arc, nw_arc = [item[0] for item in quarters]
+        center = _tile_loop([
+            _tile_line(_tile_point(1.0 / 3.0, 0), _tile_point(2.0 / 3.0, 0)),
+            _tile_arc(
+                _tile_point(2.0 / 3.0, 0),
+                _tile_point(1.0 - 1.0 / 3.0 / math.sqrt(2.0),
+                            1.0 / 3.0 / math.sqrt(2.0)),
+                _tile_point(1, 1.0 / 3.0),
+            ),
+            _tile_line(_tile_point(1, 1.0 / 3.0), _tile_point(1, 2.0 / 3.0)),
+            _tile_arc(
+                _tile_point(1, 2.0 / 3.0),
+                _tile_point(1.0 - 1.0 / 3.0 / math.sqrt(2.0),
+                            1.0 - 1.0 / 3.0 / math.sqrt(2.0)),
+                _tile_point(2.0 / 3.0, 1),
+            ),
+            _tile_line(_tile_point(2.0 / 3.0, 1), _tile_point(1.0 / 3.0, 1)),
+            _tile_arc(
+                _tile_point(1.0 / 3.0, 1),
+                _tile_point(1.0 / 3.0 / math.sqrt(2.0),
+                            1.0 - 1.0 / 3.0 / math.sqrt(2.0)),
+                _tile_point(0, 2.0 / 3.0),
+            ),
+            _tile_line(_tile_point(0, 2.0 / 3.0), _tile_point(0, 1.0 / 3.0)),
+            _tile_arc(
+                _tile_point(0, 1.0 / 3.0),
+                _tile_point(1.0 / 3.0 / math.sqrt(2.0),
+                            1.0 / 3.0 / math.sqrt(2.0)),
+                _tile_point(1.0 / 3.0, 0),
+            ),
+        ])
+        color_loops = {0: [item[1] for item in quarters], 1: [center]}
+        curves = [sw_arc, se_arc, ne_arc, nw_arc]
+    elif tile_type == 2:
+        left_arc, left_loop = _tile_semicircle("left")
+        right_arc, right_loop = _tile_semicircle("right")
+        rectangle = _tile_rectangle(1.0 / 3.0, 0, 2.0 / 3.0, 1)
+        left_background = _tile_loop([
+            _tile_line(_tile_point(0, 0), _tile_point(1.0 / 3.0, 0)),
+            _tile_line(_tile_point(1.0 / 3.0, 0), _tile_point(1.0 / 3.0, 1)),
+            _tile_line(_tile_point(1.0 / 3.0, 1), _tile_point(0, 1)),
+            _tile_line(_tile_point(0, 1), _tile_point(0, 2.0 / 3.0)),
+            _tile_arc(
+                _tile_point(0, 2.0 / 3.0),
+                _tile_point(1.0 / 6.0, 0.5),
+                _tile_point(0, 1.0 / 3.0),
+            ),
+            _tile_line(_tile_point(0, 1.0 / 3.0), _tile_point(0, 0)),
+        ])
+        right_background = _tile_loop([
+            _tile_line(_tile_point(2.0 / 3.0, 0), _tile_point(1, 0)),
+            _tile_line(_tile_point(1, 0), _tile_point(1, 1.0 / 3.0)),
+            _tile_arc(
+                _tile_point(1, 1.0 / 3.0),
+                _tile_point(5.0 / 6.0, 0.5),
+                _tile_point(1, 2.0 / 3.0),
+            ),
+            _tile_line(_tile_point(1, 2.0 / 3.0), _tile_point(1, 1)),
+            _tile_line(_tile_point(1, 1), _tile_point(2.0 / 3.0, 1)),
+            _tile_line(_tile_point(2.0 / 3.0, 1), _tile_point(2.0 / 3.0, 0)),
+        ])
+        color_loops = {
+            0: [left_background, right_background],
+            1: [left_loop, right_loop, rectangle],
+        }
+        curves = [
+            left_arc,
+            right_arc,
+            _tile_line(_tile_point(1.0 / 3.0, 0),
+                       _tile_point(1.0 / 3.0, 1)),
+            _tile_line(_tile_point(2.0 / 3.0, 0),
+                       _tile_point(2.0 / 3.0, 1)),
+        ]
+    elif tile_type == 3:
+        top_left_arc, top_left_loop = _tile_quarter_circle("top_left")
+        top_right_arc, top_right_loop = _tile_quarter_circle("top_right")
+        rectangle = _tile_rectangle(0, 0, 1, 1.0 / 3.0)
+        center = _tile_loop([
+            _tile_line(_tile_point(0, 1.0 / 3.0), _tile_point(1, 1.0 / 3.0)),
+            _tile_line(_tile_point(1, 1.0 / 3.0), _tile_point(1, 2.0 / 3.0)),
+            _tile_arc(
+                _tile_point(1, 2.0 / 3.0),
+                _tile_point(1.0 - 1.0 / 3.0 / math.sqrt(2.0),
+                            1.0 - 1.0 / 3.0 / math.sqrt(2.0)),
+                _tile_point(2.0 / 3.0, 1),
+            ),
+            _tile_line(_tile_point(2.0 / 3.0, 1), _tile_point(1.0 / 3.0, 1)),
+            _tile_arc(
+                _tile_point(1.0 / 3.0, 1),
+                _tile_point(1.0 / 3.0 / math.sqrt(2.0),
+                            1.0 - 1.0 / 3.0 / math.sqrt(2.0)),
+                _tile_point(0, 2.0 / 3.0),
+            ),
+            _tile_line(_tile_point(0, 2.0 / 3.0), _tile_point(0, 1.0 / 3.0)),
+        ])
+        color_loops = {
+            0: [top_left_loop, top_right_loop, rectangle],
+            1: [center],
+        }
+        curves = [
+            top_left_arc,
+            top_right_arc,
+            _tile_line(_tile_point(0, 1.0 / 3.0), _tile_point(1, 1.0 / 3.0)),
+        ]
+    else:
+        raise ValueError("Tipo di tessera non valido: {}".format(tile_type))
+
+    return curves, color_loops
+
+
+def tile_semicircles():
+    return _tile_definition(0)[0]
+
+
+def tile_corner_quarters():
+    return _tile_definition(1)[0]
+
+
+def tile_semicircles_rectangle():
+    return _tile_definition(2)[0]
+
+
+def tile_corner_quarters_rectangle():
+    return _tile_definition(3)[0]
+
+
+# L'indice corrisponde al tipo di tessera usato nella griglia.
+TILE_LIBRARY = [
+    tile_semicircles,
+    tile_corner_quarters,
+    tile_semicircles_rectangle,
+    tile_corner_quarters_rectangle,
+]
+
+
+# ======================================================================
+# PARTE 2 -- Scelta della tessera in base ai vicini e al seed
+# ======================================================================
+
+
+def _tile_edge_colors(tile_type, rotation):
+    """Campiona i colori sui lati in tre fasce, dopo la rotazione."""
+    edge_samples = {
+        "bottom": ((1.0 / 6.0, 0), (0.5, 0), (5.0 / 6.0, 0)),
+        "right": ((1, 1.0 / 6.0), (1, 0.5), (1, 5.0 / 6.0)),
+        "top": ((1.0 / 6.0, 1), (0.5, 1), (5.0 / 6.0, 1)),
+        "left": ((0, 1.0 / 6.0), (0, 0.5), (0, 5.0 / 6.0)),
+    }
+    quarter_turns = rotation % 4
+    result = {}
+
+    for side, samples in edge_samples.items():
+        colors = []
+        for x, y in samples:
+            if quarter_turns == 1:
+                x, y = y, 1 - x
+            elif quarter_turns == 2:
+                x, y = 1 - x, 1 - y
+            elif quarter_turns == 3:
+                x, y = 1 - y, x
+            if tile_type == 0:
+                colored = (
+                    (y in (0, 1) and 1.0 / 3.0 < x < 2.0 / 3.0)
+                    or (x == 1 and 1.0 / 3.0 < y < 2.0 / 3.0)
+                )
+                colors.append(int(colored))
+            elif tile_type == 1:
+                in_empty_quarter = any(
+                    (x - cx) ** 2 + (y - cy) ** 2 < (1.0 / 3.0) ** 2
+                    for cx, cy in ((0, 0), (1, 0), (1, 1), (0, 1))
+                )
+                colors.append(int(not in_empty_quarter))
+            elif tile_type == 2:
+                colored = (
+                    (x in (0, 1) and 1.0 / 3.0 < y < 2.0 / 3.0)
+                    or (y in (0, 1) and 1.0 / 3.0 < x < 2.0 / 3.0)
+                )
+                colors.append(int(colored))
+            else:
+                in_empty_rectangle = y < 1.0 / 3.0
+                in_empty_quarter = any(
+                    (x - cx) ** 2 + (y - 1) ** 2 < (1.0 / 3.0) ** 2
+                    for cx in (0, 1)
+                )
+                colors.append(int(not (in_empty_rectangle or in_empty_quarter)))
+        result[side] = tuple(colors)
+
+    return result
+
+
+def _tile_candidates(i, j, rng, grid):
+    left = None
+    bottom = None
+    if i > 0:
+        left = grid[i - 1][j]
+    if j > 0:
+        bottom = grid[i][j - 1]
+
+    neighbor_types = [neighbor[0] for neighbor in (left, bottom) if neighbor]
+    type_weights = [
+        2 ** sum(neighbor_type == candidate for neighbor_type in neighbor_types)
+        for candidate in range(len(TILE_LIBRARY))
+    ]
+
+    left_colors = _tile_edge_colors(*left)["right"] if left else None
+    bottom_colors = _tile_edge_colors(*bottom)["top"] if bottom else None
+    candidates = []
+    for tile_type, weight in enumerate(type_weights):
+        for rotation in range(4):
+            edge_colors = _tile_edge_colors(tile_type, rotation)
+            if left_colors and edge_colors["left"] != left_colors:
+                continue
+            if bottom_colors and edge_colors["bottom"] != bottom_colors:
+                continue
+            candidates.append(((tile_type, rotation), weight))
+
+    return candidates
+
+
+def _weighted_candidate_order(candidates, rng):
+    remaining = list(candidates)
+    ordered = []
+    while remaining:
+        choice = rng.choices(
+            remaining,
+            weights=[weight for _, weight in remaining],
+            k=1,
+        )[0]
+        ordered.append(choice[0])
+        remaining.remove(choice)
+    return ordered
+
+
+def choose_tile(i, j, rng, grid):
+    """Sceglie una tessera compatibile con i vicini gia' posizionati."""
+    candidates = _tile_candidates(i, j, rng, grid)
+    if not candidates:
+        raise RuntimeError("Nessuna rotazione combacia con i colori dei vicini")
+    return rng.choices(
+        [tile for tile, _ in candidates],
+        weights=[weight for _, weight in candidates],
+        k=1,
+    )[0]
+
+
+def _normalize_pattern_mode(pattern_mode):
+    if pattern_mode is None:
+        return "random"
+    mode = str(pattern_mode).strip().lower().replace(" ", "_").replace("-", "_")
+    aliases = {
+        "random": "random",
+        "casuale": "random",
+        "repeat_2x2": "repeat_2x2",
+        "modulo_2x2": "repeat_2x2",
+        "diagonal": "diagonal",
+        "fasce_diagonali": "diagonal",
+        "concentric": "concentric",
+        "anelli_concentrici": "concentric",
+        "symmetric": "symmetric",
+        "simmetria_centrale": "symmetric",
+    }
+    if mode not in aliases:
+        raise ValueError(
+            "pattern_mode deve essere uno tra: random, repeat_2x2, "
+            "diagonal, concentric, symmetric"
+        )
+    return aliases[mode]
+
+
+def _rotate_module_cell(x, y, turns):
+    if turns == 1:
+        return 1 - y, x
+    if turns == 2:
+        return 1 - x, 1 - y
+    if turns == 3:
+        return y, 1 - x
+    return x, y
+
+
+def _rotate_module_position(x, y, turns, block_count):
+    for _ in range(turns):
+        x, y = block_count - 1 - y, x
+    return x, y
+
+
+def _symmetric_module_turns(block_x, block_y, blocks_x, blocks_y):
+    if blocks_x == blocks_y:
+        orbit = [
+            _rotate_module_position(block_x, block_y, turns, blocks_x)
+            for turns in range(4)
+        ]
+        representative = min(orbit, key=lambda point: (point[1], point[0]))
+        if len(set(orbit)) == 1:
+            return None
+        for turns in range(4):
+            if _rotate_module_position(
+                representative[0], representative[1], turns, blocks_x
+            ) == (block_x, block_y):
+                return turns
+        raise RuntimeError("Impossibile determinare la simmetria del modulo")
+
+    opposite = (blocks_x - 1 - block_x, blocks_y - 1 - block_y)
+    if opposite == (block_x, block_y):
+        return None
+    representative = min(
+        ((block_x, block_y), opposite),
+        key=lambda point: (point[1], point[0]),
+    )
+    return 0 if representative == (block_x, block_y) else 2
+
+
+def _ordered_tile_grid(nx, ny, pattern_mode):
+    grid = [[None for _ in range(ny)] for _ in range(nx)]
+    blocks_x = (nx + 1) // 2
+    blocks_y = (ny + 1) // 2
+    motif = ((0, 3), (1, 2))
+    base_rotations = {0: 2, 1: 0, 2: 0, 3: 3}
+
+    for block_x in range(blocks_x):
+        for block_y in range(blocks_y):
+            if pattern_mode == "repeat_2x2":
+                turns = 0
+            elif pattern_mode == "diagonal":
+                turns = (block_x + block_y) % 4
+            elif pattern_mode == "concentric":
+                center_x = (blocks_x - 1) / 2.0
+                center_y = (blocks_y - 1) / 2.0
+                layer = max(
+                    abs(block_x - center_x),
+                    abs(block_y - center_y),
+                )
+                turns = int(layer) % 4
+            else:
+                turns = _symmetric_module_turns(
+                    block_x, block_y, blocks_x, blocks_y
+                )
+
+            for local_y in range(2):
+                for local_x in range(2):
+                    if turns is None:
+                        tile_type = 1
+                        x, y = local_x, local_y
+                        rotation = 0
+                    else:
+                        tile_type = motif[local_y][local_x]
+                        x, y = _rotate_module_cell(local_x, local_y, turns)
+                        rotation = (base_rotations[tile_type] + turns) % 4
+
+                    i = 2 * block_x + x
+                    j = 2 * block_y + y
+                    if i < nx and j < ny:
+                        grid[i][j] = (tile_type, rotation)
+
+    return grid
+
+
+# ======================================================================
+# PARTE 3 -- Piazzare le tessere sulla griglia
+# ======================================================================
+
+
+def place_tile(curves, i, j, rotation):
+    """Copia le curve di una tessera e le mette nella cella (i, j).
+
+    Si ruota attorno al centro della tessera (0.5, 0.5), poi si scala
+    alla dimensione fissa e infine si sposta nella cella.
+    """
+    xform = _tile_transform(i, j, rotation)
+
+    placed = []
+    for c in curves:
+        copy = c.DuplicateCurve()
+        copy.Transform(xform)
+        placed.append(copy)
+    return placed
+
+
+def _tile_transform(i, j, rotation):
+    rot = rg.Transform.Rotation(rotation * math.pi / 2.0,
+                                rg.Vector3d.ZAxis,
+                                rg.Point3d(0.5, 0.5, 0))
+    scale = rg.Transform.Scale(rg.Point3d.Origin, TILE_SIZE)
+    move = rg.Transform.Translation(i * TILE_SIZE, j * TILE_SIZE, 0)
+    return rg.Transform.Multiply(move, rg.Transform.Multiply(scale, rot))
+
+
+def _make_planar_region(loop):
+    breps = rg.Brep.CreatePlanarBreps([loop], 1e-6)
+    if not breps:
+        raise RuntimeError("Impossibile creare una superficie planare della tessera")
+    return breps[0]
+
+
+def make_floor_surfaces(
+    nx=GRID_NX,
+    ny=GRID_NY,
+    seed=FLOOR_SEED,
+    pattern_mode="random",
+):
+    """Genera superfici delle quattro tessere, raggruppate per colore."""
+    _, grid = make_floor_pattern(
+        nx=nx,
+        ny=ny,
+        seed=seed,
+        pattern_mode=pattern_mode,
+    )
+    base_regions = {}
+    for tile_type in range(len(TILE_LIBRARY)):
+        _, color_loops = _tile_definition(tile_type)
+        base_regions[tile_type] = [
+            (_make_planar_region(loop), color)
+            for color, loops in color_loops.items()
+            for loop in loops
+        ]
+    color_0_surfaces = []
+    color_1_surfaces = []
+
+    for i in range(nx):
+        for j in range(ny):
+            tile_type, rotation = grid[i][j]
+            transform = _tile_transform(i, j, rotation)
+            regions = base_regions[tile_type]
+            for surface, base_color in regions:
+                copy = surface.DuplicateBrep()
+                copy.Transform(transform)
+                if base_color == 0:
+                    color_0_surfaces.append(copy)
+                else:
+                    color_1_surfaces.append(copy)
+
+    return color_0_surfaces, color_1_surfaces
+
+
+def make_floor_grid(nx=GRID_NX, ny=GRID_NY):
+    """Crea le linee dei bordi delle celle della griglia."""
+    lines = []
+    for i in range(nx + 1):
+        x = i * TILE_SIZE
+        start = rg.Point3d(x, 0, 0)
+        end = rg.Point3d(x, ny * TILE_SIZE, 0)
+        lines.append(rg.LineCurve(start, end))
+
+    for j in range(ny + 1):
+        y = j * TILE_SIZE
+        start = rg.Point3d(0, y, 0)
+        end = rg.Point3d(nx * TILE_SIZE, y, 0)
+        lines.append(rg.LineCurve(start, end))
+
+    return lines
+
+
+def make_floor_pattern(
+    nx=GRID_NX,
+    ny=GRID_NY,
+    seed=FLOOR_SEED,
+    pattern_mode="random",
+):
+    """Genera il pattern del pavimento.
+
+    Params:
+        nx, ny (int): numero di tessere in x e in y.
+        seed (int): stesso seed = stesso pattern. Default 1.
+        pattern_mode (str): random, repeat_2x2, diagonal, concentric o
+            symmetric. Sono accettate anche le etichette italiane usate
+            dalla Value List di Grasshopper.
+
+    Returns:
+        tuple: (curves, grid)
+            curves -- lista di Rhino.Geometry.Curve del pattern
+            grid   -- grid[i][j] = (tile_type, rotation), i dati del pattern
+    """
+    rng = random.Random(seed)
+    pattern_mode = _normalize_pattern_mode(pattern_mode)
+
+    if pattern_mode == "random":
+        grid = [[None for _ in range(ny)] for _ in range(nx)]
+
+        def fill_grid(i, j):
+            if i >= nx:
+                return True
+            if j >= ny:
+                return fill_grid(i + 1, 0)
+
+            candidates = _tile_candidates(i, j, rng, grid)
+            for tile in _weighted_candidate_order(candidates, rng):
+                grid[i][j] = tile
+                if fill_grid(i, j + 1):
+                    return True
+            grid[i][j] = None
+            return False
+
+        if not fill_grid(0, 0):
+            raise RuntimeError(
+                "Impossibile completare una griglia di tessere compatibili"
+            )
+    else:
+        grid = _ordered_tile_grid(nx, ny, pattern_mode)
+
+    curves = []
+    tile_curves = [factory() for factory in TILE_LIBRARY]
+    for i in range(nx):
+        for j in range(ny):
+            tile_type, rotation = grid[i][j]
+            curves.extend(place_tile(tile_curves[tile_type], i, j, rotation))
+
+    return curves, grid
+
+
+# ======================================================================
+# USO IN GRASSHOPPER
+# ======================================================================
+# Output del componente: curves
+
+# Collega una Value List all'input "pattern_mode" di GhPython.
+# Valori: random, repeat_2x2, diagonal, concentric, symmetric.
+floor_pattern_mode = locals().get("pattern_mode", "random")
+curves, grid = make_floor_pattern(pattern_mode=floor_pattern_mode)
